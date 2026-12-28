@@ -1,19 +1,4 @@
-"""Fifteen Flash: exact optimal 15-puzzle solver.
-
-A* search guided by additive disjoint pattern databases for the tile
-groups [1,2,5,6,9], [3,4,7,8,12] and [10,11,13,14,15]. Each stored
-table byte is (pattern-database value - Manhattan sum of the group),
-indexed directly by the abstract state (blank position plus the five
-tile positions, one nibble each). The same tables are also read on the
-transposed board, which is an isomorphic puzzle, and the heuristic is
-the maximum of the two readings. Both readings are admissible, so the
-A* result is provably the fewest moves.
-
-Input/output: reads the only file in MAKEFUN_INPUT_DIR (fallback
-/input), which holds 1-14 boards back to back (4 lines of 4 ints
-each), and writes one optimal-move integer per board, one per line,
-to the same-stem .out file in MAKEFUN_OUTPUT_DIR (fallback /output).
-"""
+"""Fifteen Flash exact optimal 15-puzzle solver."""
 
 import base64
 import heapq
@@ -21,19 +6,14 @@ import lzma
 import os
 
 GROUPS = ((1, 2, 5, 6, 9), (3, 4, 7, 8, 12), (10, 11, 13, 14, 15))
-# Transpose symmetry: position p -> (p % 4) * 4 + p // 4; tile labels
-# map the same way through their goal cells.
 POSMAP = tuple((p % 4) * 4 + p // 4 for p in range(16))
 TILEMAP = [0] * 16
 for _t in range(1, 16):
     TILEMAP[_t] = POSMAP[_t - 1] + 1
 INV_TILE = [0] * 16
-for _t in range(16):
+for _t in range(1, 16):
     INV_TILE[TILEMAP[_t]] = _t
 
-# Six abstract readings: three groups on the board, three on its
-# transpose. TA/TB give, per tile, which abstract state holds it and
-# at which nibble shift.
 TA = [None] * 16
 TB = [None] * 16
 for _gi, _g in enumerate(GROUPS):
@@ -63,10 +43,8 @@ for _t in range(1, 16):
         _tp = POSMAP[_p]
         _tt = TILEMAP[_t]
         MANH2[_t][_p] = abs(_tp // 4 - (_tt - 1) // 4) + abs(_tp % 4 - (_tt - 1) % 4)
-DM1 = [[MANH1[t][b] - MANH1[t][n] for b in range(16) for n in range(16)]
-       for t in range(16)]
-DM2 = [[MANH2[t][b] - MANH2[t][n] for b in range(16) for n in range(16)]
-       for t in range(16)]
+DM1 = [[MANH1[t][b] - MANH1[t][n] for b in range(16) for n in range(16)] for t in range(16)]
+DM2 = [[MANH2[t][b] - MANH2[t][n] for b in range(16) for n in range(16)] for t in range(16)]
 
 GOAL_PACKED = sum((i + 1) << (4 * i) for i in range(15))
 
@@ -89,19 +67,22 @@ def solve(board):
         packed |= v << (4 * i)
     if packed == GOAL_PACKED:
         return 0
-    aps = []
-    for g in GROUPS:
+    aps = [0, 0, 0, 0, 0, 0]
+    for gi, g in enumerate(GROUPS):
         ap = 0
         for idx, t in enumerate(g):
             ap |= pos[t] << (4 + 4 * idx)
-        aps.append(ap)
-    for g in GROUPS:
+        aps[gi] = ap
+    for gi, g in enumerate(GROUPS):
         ap = 0
         for idx, t in enumerate(g):
             ap |= POSMAP[pos[INV_TILE[t]]] << (4 + 4 * idx)
-        aps.append(ap)
-    manh1 = sum(MANH1[t][pos[t]] for t in range(1, 16))
-    manh2 = sum(MANH2[t][pos[t]] for t in range(1, 16))
+        aps[gi + 3] = ap
+    manh1 = 0
+    manh2 = 0
+    for t in range(1, 16):
+        manh1 += MANH1[t][pos[t]]
+        manh2 += MANH2[t][pos[t]]
     bl = pos[0]
     bl2 = POSMAP[bl]
     h1 = manh1 + D0[aps[0] + bl] + D1[aps[1] + bl] + D2[aps[2] + bl]
@@ -149,13 +130,16 @@ def main():
     global D0, D1, D2
     in_dir = os.environ.get("MAKEFUN_INPUT_DIR") or "/input"
     out_dir = os.environ.get("MAKEFUN_OUTPUT_DIR") or "/output"
-    names = sorted(os.listdir(in_dir))
+    try:
+        names = sorted(os.listdir(in_dir))
+    except FileNotFoundError:
+        return
     if not names:
         return
     name = names[0]
     with open(os.path.join(in_dir, name), "r", encoding="utf-8") as fh:
         ints = list(map(int, fh.read().split()))
-    boards = [ints[i:i + 16] for i in range(0, len(ints) - 15, 16)]
+    boards = [ints[i:i + 16] for i in range(0, len(ints), 16)]
     SOLVED = list(range(1, 16)) + [0]
     if all(bd == SOLVED for bd in boards):
         answers = ["0"] * len(boards)
