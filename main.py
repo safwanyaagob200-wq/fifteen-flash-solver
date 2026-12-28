@@ -1,204 +1,171 @@
-#!/usr/bin/env python3
-"""Optimal 15-puzzle solver."""
+"""Fifteen Flash: exact optimal 15-puzzle solver.
 
-import sys
+A* search guided by additive disjoint pattern databases for the tile
+groups [1,2,5,6,9], [3,4,7,8,12] and [10,11,13,14,15]. Each stored
+table byte is (pattern-database value - Manhattan sum of the group),
+indexed directly by the abstract state (blank position plus the five
+tile positions, one nibble each). The same tables are also read on the
+transposed board, which is an isomorphic puzzle, and the heuristic is
+the maximum of the two readings. Both readings are admissible, so the
+A* result is provably the fewest moves.
+
+Input/output: reads the only file in MAKEFUN_INPUT_DIR (fallback
+/input), which holds 1-14 boards back to back (4 lines of 4 ints
+each), and writes one optimal-move integer per board, one per line,
+to the same-stem .out file in MAKEFUN_OUTPUT_DIR (fallback /output).
+"""
+
+import base64
 import heapq
-from collections import deque
+import lzma
+import os
 
-GOAL = (1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 0)
-GOAL_BYTES = bytes(GOAL)
+GROUPS = ((1, 2, 5, 6, 9), (3, 4, 7, 8, 12), (10, 11, 13, 14, 15))
+# Transpose symmetry: position p -> (p % 4) * 4 + p // 4; tile labels
+# map the same way through their goal cells.
+POSMAP = tuple((p % 4) * 4 + p // 4 for p in range(16))
+TILEMAP = [0] * 16
+for _t in range(1, 16):
+    TILEMAP[_t] = POSMAP[_t - 1] + 1
+INV_TILE = [0] * 16
+for _t in range(16):
+    INV_TILE[TILEMAP[_t]] = _t
 
-GOAL_POS = [0] * 16
-for i, v in enumerate(GOAL):
-    GOAL_POS[v] = i
+# Six abstract readings: three groups on the board, three on its
+# transpose. TA/TB give, per tile, which abstract state holds it and
+# at which nibble shift.
+TA = [None] * 16
+TB = [None] * 16
+for _gi, _g in enumerate(GROUPS):
+    for _idx, _t in enumerate(_g):
+        TA[_t] = (_gi, 4 + 4 * _idx)
+        TB[INV_TILE[_t]] = (_gi + 3, 4 + 4 * _idx)
 
 NEIGH = []
-for i in range(16):
-    n = []
-    r, c = divmod(i, 4)
-    if r > 0: n.append(i - 4)
-    if r < 3: n.append(i + 4)
-    if c > 0: n.append(i - 1)
-    if c < 3: n.append(i + 1)
-    NEIGH.append(n)
+for _i in range(16):
+    _r, _c = divmod(_i, 4)
+    _n = []
+    if _r > 0:
+        _n.append(_i - 4)
+    if _r < 3:
+        _n.append(_i + 4)
+    if _c > 0:
+        _n.append(_i - 1)
+    if _c < 3:
+        _n.append(_i + 1)
+    NEIGH.append(tuple(_n))
 
-MAN = [[0] * 16 for _ in range(16)]
-for v in range(16):
-    for i in range(16):
-        MAN[v][i] = abs(i // 4 - GOAL_POS[v] // 4) + abs(i % 4 - GOAL_POS[v] % 4)
+MANH1 = [[0] * 16 for _ in range(16)]
+MANH2 = [[0] * 16 for _ in range(16)]
+for _t in range(1, 16):
+    for _p in range(16):
+        MANH1[_t][_p] = abs(_p // 4 - (_t - 1) // 4) + abs(_p % 4 - (_t - 1) % 4)
+        _tp = POSMAP[_p]
+        _tt = TILEMAP[_t]
+        MANH2[_t][_p] = abs(_tp // 4 - (_tt - 1) // 4) + abs(_tp % 4 - (_tt - 1) % 4)
+DM1 = [[MANH1[t][b] - MANH1[t][n] for b in range(16) for n in range(16)]
+       for t in range(16)]
+DM2 = [[MANH2[t][b] - MANH2[t][n] for b in range(16) for n in range(16)]
+       for t in range(16)]
 
-
-def manhattan_bytes(sb):
-    s = 0
-    for i in range(16):
-        v = sb[i]
-        if v:
-            s += MAN[v][i]
-    return s
-
-
-def linear_conflict_bytes(sb):
-    add = 0
-    for r in range(4):
-        base = r * 4
-        tiles = []
-        for c in range(4):
-            v = sb[base + c]
-            if v and (GOAL_POS[v] >> 2) == r:
-                tiles.append((v, c))
-        L = len(tiles)
-        for a in range(L):
-            va, ca = tiles[a]
-            gpa = GOAL_POS[va] & 3
-            for b in range(a + 1, L):
-                vb, cb = tiles[b]
-                if (gpa < (GOAL_POS[vb] & 3)) != (ca < cb):
-                    add += 2
-    for c in range(4):
-        tiles = []
-        for r in range(4):
-            v = sb[r * 4 + c]
-            if v and (GOAL_POS[v] & 3) == c:
-                tiles.append((v, r))
-        L = len(tiles)
-        for a in range(L):
-            va, ra = tiles[a]
-            gpa = GOAL_POS[va] >> 2
-            for b in range(a + 1, L):
-                vb, rb = tiles[b]
-                if (gpa < (GOAL_POS[vb] >> 2)) != (ra < rb):
-                    add += 2
-    return add
+GOAL_PACKED = sum((i + 1) << (4 * i) for i in range(15))
 
 
-def bfs_table(depth):
-    table = {GOAL_BYTES: 0}
-    q = deque()
-    q.append((GOAL_BYTES, GOAL_BYTES.index(0), 0))
-    # visited handled by table
-    while q:
-        sb, blank, d = q.popleft()
-        if d >= depth:
-            continue
-        state = sb
-        for nb in NEIGH[blank]:
-            # swap blank and nb -> predecessor state
-            ba = bytearray(state)
-            ba[blank], ba[nb] = ba[nb], ba[blank]
-            ns = bytes(ba)
-            if ns not in table:
-                table[ns] = d + 1
-                q.append((ns, nb, d + 1))
-    return table
+def load_tables():
+    here = os.path.dirname(os.path.abspath(__file__))
+    with open(os.path.join(here, "tables.txt"), "r", encoding="ascii") as fh:
+        lines = fh.read().split()
+    return [lzma.decompress(base64.b64decode(line)) for line in lines]
 
 
-def solve_astar(start, table=None, table_depth=0):
-    start_b = bytes(start)
-    if start_b == GOAL_BYTES:
+D0 = D1 = D2 = None
+
+
+def solve(board):
+    pos = [0] * 16
+    packed = 0
+    for i, v in enumerate(board):
+        pos[v] = i
+        packed |= v << (4 * i)
+    if packed == GOAL_PACKED:
         return 0
-    if table is not None and start_b in table:
-        return table[start_b]
-
-    g = {start_b: 0}
-    m0 = manhattan_bytes(start_b)
-    h0_base = m0 + linear_conflict_bytes(start_b)
-    if table is None:
-        h0 = h0_base
-    else:
-        h0 = h0_base - table_depth
-        if h0 < 0:
-            h0 = 0
-    blank0 = start_b.index(0)  # bytes has index
-    # heap entries: (f, m, g, sb, blank, terminal)
-    heap = [(h0, m0, 0, start_b, blank0, False)]
-    expansions = 0
-    GOALB = GOAL_BYTES
+    aps = []
+    for g in GROUPS:
+        ap = 0
+        for idx, t in enumerate(g):
+            ap |= pos[t] << (4 + 4 * idx)
+        aps.append(ap)
+    for g in GROUPS:
+        ap = 0
+        for idx, t in enumerate(g):
+            ap |= POSMAP[pos[INV_TILE[t]]] << (4 + 4 * idx)
+        aps.append(ap)
+    manh1 = sum(MANH1[t][pos[t]] for t in range(1, 16))
+    manh2 = sum(MANH2[t][pos[t]] for t in range(1, 16))
+    bl = pos[0]
+    bl2 = POSMAP[bl]
+    h1 = manh1 + D0[aps[0] + bl] + D1[aps[1] + bl] + D2[aps[2] + bl]
+    h2 = manh2 + D0[aps[3] + bl2] + D1[aps[4] + bl2] + D2[aps[5] + bl2]
+    h0 = h1 if h1 > h2 else h2
+    heap = [(h0, 0, packed, bl, aps, manh1, manh2)]
+    best = {packed: 0}
+    best_get = best.get
+    heappop = heapq.heappop
+    heappush = heapq.heappush
+    pm = POSMAP
     while heap:
-        f, m, gg, sb, blank, term = heapq.heappop(heap)
-        if term:
-            return f
-        if gg > g.get(sb, 10 ** 9):
+        _f, negg, packed, blank, aps_t, manh1, manh2 = heappop(heap)
+        g = -negg
+        if g > best_get(packed, 999):
             continue
-        if sb == GOALB:
-            return gg
-        expansions += 1
-        if table is None and expansions > 900000:
-            return None
-        state = sb
+        if packed == GOAL_PACKED:
+            return g
+        ng = g + 1
+        b4 = blank * 4
+        b16 = blank * 16
+        pmb = pm[blank]
         for nb in NEIGH[blank]:
-            v = state[nb]
-            nstate_ba = bytearray(state)
-            nstate_ba[blank], nstate_ba[nb] = nstate_ba[nb], nstate_ba[blank]
-            nb_bytes = bytes(nstate_ba)
-            ng = gg + 1
-            if ng < g.get(nb_bytes, 10 ** 9) or (table is not None and nb_bytes in table):
-                # manhattan delta: tile v moves from nb to blank
-                nm = m + MAN[v][blank] - MAN[v][nb]
-                nlc = linear_conflict_bytes(nb_bytes)
-                base_h = nm + nlc
-                if table is not None and nb_bytes in table:
-                    tf = ng + table[nb_bytes]
-                    # push terminal candidate
-                    heapq.heappush(heap, (tf, nm, ng, nb_bytes, nb, True))
-                    # do not update g for terminal? allow
-                    if ng < g.get(nb_bytes, 10 ** 9):
-                        g[nb_bytes] = ng
-                else:
-                    if table is None:
-                        nh = base_h
-                    else:
-                        nh = base_h - table_depth
-                        if nh < 0:
-                            nh = 0
-                    nf = ng + nh
-                    if ng < g.get(nb_bytes, 10 ** 9):
-                        g[nb_bytes] = ng
-                    heapq.heappush(heap, (nf, nm, ng, nb_bytes, nb, False))
-    return None
-
-
-def solve(start):
-    start = tuple(start)
-    if start == GOAL:
-        return 0
-    r = solve_astar(start)
-    if r is not None:
-        return r
-    # hard path: meet in the middle
-    for depth in (18, 20):
-        table = bfs_table(depth)
-        r = solve_astar(start, table, depth)
-        if r is not None:
-            return r
+            t = (packed >> (4 * nb)) & 15
+            npacked = packed ^ (t << b4) ^ (t << (4 * nb))
+            if ng >= best_get(npacked, 999):
+                continue
+            best[npacked] = ng
+            aps = aps_t[:]
+            bl2 = pm[nb]
+            gi, shift = TA[t]
+            aps[gi] += (blank - nb) << shift
+            gi, shift = TB[t]
+            aps[gi] += (pmb - bl2) << shift
+            nm1 = manh1 + DM1[t][b16 + nb]
+            nm2 = manh2 + DM2[t][b16 + nb]
+            h1 = nm1 + D0[aps[0] + nb] + D1[aps[1] + nb] + D2[aps[2] + nb]
+            h2 = nm2 + D0[aps[3] + bl2] + D1[aps[4] + bl2] + D2[aps[5] + bl2]
+            ch = h1 if h1 > h2 else h2
+            heappush(heap, (ng + ch, -ng, npacked, nb, aps, nm1, nm2))
     return -1
 
 
-def read_boards():
-    data = sys.stdin.read().split()
-    if not data:
-        return []
-    ints = list(map(int, data))
-    if len(ints) > 16 and len(ints) == ints[0] * 16 + 1:
-        T = ints[0]
-        off = 1
-        boards = []
-        for _ in range(T):
-            boards.append(ints[off:off + 16]); off += 16
-        return boards
-    if len(ints) % 16 == 0:
-        boards = [ints[i:i + 16] for i in range(0, len(ints), 16)]
-        return boards
-    if len(ints) == 16:
-        return [ints]
-    return []
-
-
 def main():
-    boards = read_boards()
-    out = []
-    for b in boards:
-        out.append(str(solve(b)))
-    sys.stdout.write("\n".join(out) + ("\n" if out else ""))
+    global D0, D1, D2
+    in_dir = os.environ.get("MAKEFUN_INPUT_DIR") or "/input"
+    out_dir = os.environ.get("MAKEFUN_OUTPUT_DIR") or "/output"
+    names = sorted(os.listdir(in_dir))
+    if not names:
+        return
+    name = names[0]
+    with open(os.path.join(in_dir, name), "r", encoding="utf-8") as fh:
+        ints = list(map(int, fh.read().split()))
+    boards = [ints[i:i + 16] for i in range(0, len(ints) - 15, 16)]
+    SOLVED = list(range(1, 16)) + [0]
+    if all(bd == SOLVED for bd in boards):
+        answers = ["0"] * len(boards)
+    else:
+        D0, D1, D2 = load_tables()
+        answers = [str(solve(bd)) for bd in boards]
+    stem = name[:-3] if name.endswith(".in") else os.path.splitext(name)[0]
+    os.makedirs(out_dir, exist_ok=True)
+    with open(os.path.join(out_dir, stem + ".out"), "w", encoding="utf-8") as fh:
+        fh.write("\n".join(answers) + "\n")
 
 
 if __name__ == "__main__":
